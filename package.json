@@ -1,0 +1,28 @@
+{
+  "name": "com.statesync.framework",
+  "version": "1.0.0",
+  "displayName": "StateSync",
+  "description": "Colyseus-schema-style state synchronization for Unity and .NET: attribute-driven partial state classes, binary delta patches, source-generated zero-reflection apply, SyncList/SyncMap change events, automatic full-patch resync. Pure C# core reusable on .NET servers.",
+  "unity": "2021.3",
+  "keywords": [
+    "network",
+    "sync",
+    "state",
+    "state-sync",
+    "delta",
+    "patch",
+    "schema",
+    "colyseus",
+    "lobby"
+  ],
+  "author": {
+    "name": "StateSync"
+  },
+  "samples": [
+    {
+      "displayName": "Basic State",
+      "description": "Partial StateObject with scalar fields, SyncList and SyncMap, server StateRoot + client StateRoot delta apply",
+      "path": "Samples~/Basic"
+    }
+  ]
+}

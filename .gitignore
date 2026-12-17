@@ -1,0 +1,7 @@
+SourceGenerator~/bin/
+SourceGenerator~/obj/
+Tests~/StateSyncVerify/bin/
+Tests~/StateSyncVerify/obj/
+Server~/bin/
+Server~/obj/
+*.user
