@@ -132,17 +132,19 @@ namespace StateSync
         /// </summary>
         public void ApplyPatch(byte[] bytes)
         {
-            SyncDispatch.Begin();
-            try
+            ApplyPatch(bytes, null);
+        }
+
+        /// <summary>
+        /// 应用补丁，并在批量事件派发前回调（如把最新状态投影到其它系统，避免事件回调读到旧视图）。
+        /// </summary>
+        public void ApplyPatch(byte[] bytes, System.Action? beforeDispatch)
+        {
+            SyncDispatch.Batch(() =>
             {
                 ApplyPatchCore(bytes);
-                SyncDispatch.End();
-            }
-            catch
-            {
-                SyncDispatch.Abort();
-                throw;
-            }
+                beforeDispatch?.Invoke();
+            });
         }
 
         void ApplyPatchCore(byte[] bytes)

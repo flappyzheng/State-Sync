@@ -31,7 +31,19 @@ namespace StateSync
 
         public void NotifyChanged()
         {
-            if (!SyncDispatch.IsApplying) _owner?.MarkFieldDirty(_fieldId);
+            if (!SyncDispatch.IsApplying && !SyncDispatch.IsSilent) _owner?.MarkFieldDirty(_fieldId);
+        }
+
+        /// <summary>已有键对应的对象值原地被修改后触发 OnChange(key, oldValue, newValue)（old/new 为同一实例）。</summary>
+        public void NotifyEntryChanged(TKey key)
+        {
+            if (!_items.TryGetValue(key, out var value)) return;
+
+            if (OnChange != null)
+            {
+                var callback = OnChange;
+                SyncDispatch.Enqueue(() => callback(key, value, value));
+            }
         }
 
         public int Count => _items.Count;
@@ -40,7 +52,10 @@ namespace StateSync
 
         public TValue this[TKey key]
         {
-            get => _items[key];
+            get
+            {
+                return _items.TryGetValue(key, out var value) ? value : default!;
+            }
             set
             {
                 if (_items.TryGetValue(key, out var old))

@@ -61,6 +61,7 @@ namespace StateSync
         {
             if (EqualityComparer<T>.Default.Equals(field, value)) return false;
 
+            var oldValue = field;
             field = value;
 
             if (value is ISyncContainerBindable container)
@@ -68,13 +69,37 @@ namespace StateSync
                 container.Bind(this, fieldId);
             }
 
-            if (!SyncDispatch.IsApplying)
+            if (!SyncDispatch.IsApplying && !SyncDispatch.IsSilent)
             {
                 Dirty.Mark(fieldId);
                 Root?.MarkDirty(ObjectId);
             }
 
+            RaiseFieldChanged(fieldId, oldValue, value);
             return true;
+        }
+
+        /// <summary>
+        /// 触发某个字段的变更事件（生成代码实现）。二进制解码和自定义传输（JSON 快照）都走这里，
+        /// 事件参数顺序统一为 (newValue, oldValue)；处于 <see cref="SyncDispatch.IsSilent"/> 时直接忽略。
+        /// </summary>
+        public void RaiseFieldChanged(int fieldId, object? oldValue, object? newValue)
+        {
+            if (SyncDispatch.IsSilent) return;
+            OnSyncFieldChanged(fieldId, oldValue, newValue);
+        }
+
+        /// <summary>由生成器按 fieldId 分发到具体字段的 XxxChanged 事件；有 [StateObject] 基类时派生类先处理自己字段再转基类。</summary>
+        protected virtual void OnSyncFieldChanged(int fieldId, object? oldValue, object? newValue)
+        {
+        }
+
+        /// <summary>
+        /// 以 (当前值, 当前值) 触发所有字段的变更事件（包括继承字段）。用于快照类传输应用首包后，
+        /// 按二进制全量包的语义通知所有监听方。应在事件批处理中调用（见 <see cref="SyncDispatch.Batch"/>）。
+        /// </summary>
+        public virtual void NotifyAllFields()
+        {
         }
 
         /// <summary>对象整体重建（进厅全量）时不做逐字段比较，直接全标脏。</summary>

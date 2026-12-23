@@ -14,7 +14,7 @@ StateSync 是一个 Colyseus Schema 风格、但**运行时零反射**的状态�
 3. **`[Sync(id)]` 的 id 是协议**。fieldId 两端必须一致（0~255，可留空洞）；属性 setter 必须调用 `SetSync(id, ref _field, value)`（编译期校验）。
 4. **写属性即标脏**。`player.Coin = 999;` 值变了自动标脏、值相等不置脏；不用手写 MarkDirty。
 5. **集合内容变化**：`SyncList` / `SyncMap` 的 `Add / Remove / Clear / 索引赋值` 自动标脏；但**改元素对象自己的字段**（`player.Roles[1].Level = 6`）后要调 `player.Roles.NotifyChanged()`（或 `player.MarkFieldDirty(fieldId)`）。
-6. **事件在整包应用后派发**。客户端 `XxxChanged(old,new)` 与集合 `OnAdd/OnChange/OnRemove` 在 `ApplyPatch` 全部应用成功后按顺序触发，handler 看到的是完整新状态；应用期间不会把客户端对象标脏。
+6. **事件在整包应用后派发**。客户端 `XxxChanged(new,old)` 与集合 `OnAdd/OnChange/OnRemove` 在 `ApplyPatch` 全部应用成功后按顺序触发，handler 看到的是完整新状态；应用期间不会把客户端对象标脏。
 
 ## 2. 安装 / 接入
 
@@ -86,9 +86,9 @@ if (serverRoot.TryBuildPatch(out var diff)) SendToClient(diff);   // 6~12 字节
 var clientRoot = new StateRoot();
 var clientPlayer = clientRoot.Add(new PlayerState());   // 相同注册顺序
 
-clientPlayer.CoinChanged += (oldValue, newValue) => UpdateCoinUI(newValue);
-clientPlayer.Roles.OnAdd += (role, index) => AddRoleUI(role);
-clientPlayer.Roles.OnRemove += (role, index) => RemoveRoleUI(role);
+clientPlayer.CoinChanged += (newValue, oldValue) => UpdateCoinUI(newValue);
+clientPlayer.Roles.OnAdd += (index, role) => AddRoleUI(role);
+clientPlayer.Roles.OnRemove += (index, role) => RemoveRoleUI(role);
 clientPlayer.Shards.OnChange += (key, oldValue, newValue) => UpdateShardUI(key, newValue);
 
 clientRoot.ApplyPatch(bytes);   // 收到服务器补丁；事件在整包应用完后派发
@@ -106,7 +106,7 @@ clientRoot.ApplyPatch(bytes);   // 收到服务器补丁；事件在整包应用
 ## 5. 核心规则与常见坑
 
 **类型支持**
-- 标量：`bool` / `int` / `long` / `float` / `double` / `string` / `enum`；生成 `XxxChanged(old, new)` 事件。
+- 标量：`bool` / `int` / `long` / `float` / `double` / `string` / `enum`；所有 `[Sync]` 字段生成 `XxxChanged(new, old)` 事件。
 - 列表：`SyncList<T>`（T 为标量或 `[StateObject]`）；字典：`SyncMap<TKey, TValue>`（TKey 为 `int`/`string`，TValue 为标量或 `[StateObject]`）；嵌套对象：单个 `[StateObject]` 类型属性（整块内联，客户端原地更新）。
 - 不支持 `List<T>` / `Dictionary<K,V>` / 嵌套集合类型直接当属性（报 `STATESYNC004`），请换 `SyncList` / `SyncMap`。
 - 字典只同步**新增与修改**，不同步删除键（键集合只增不减的业务）；数组按索引对齐：尾部增删触发 `OnAdd/OnRemove`，中间插入/删除表现为后续索引的 `OnChange`。
@@ -130,19 +130,19 @@ clientRoot.ApplyPatch(bytes);   // 收到服务器补丁；事件在整包应用
 | 位置 | 成员 |
 | --- | --- |
 | 特性 | `[StateObject]`（类，必须 `partial`）；`[Sync(int fieldId)]`（属性，setter 调 `SetSync`） |
-| `SyncObject` | 生成成员：`FieldCount / UsedFieldCount / IsFieldUsed / WriteField / ReadField / WriteInline / ReadInline / WriteInlineChanged / SameAs / CloneSync`；手写可用：`MarkAllDirty() / MarkFieldDirty(fieldId)`；生成事件：标量 `XxxChanged(old,new)` |
-| `StateRoot` | `Add<T>(T) / RequestFull() / TryBuildPatch(out byte[] bytes) / ApplyPatch(byte[] bytes) / MarkDirty(ushort objectId) / Version / ObjectCount` |
-| `SyncList<T>` | `Count / this[i] / Add / Insert / RemoveAt / Remove / Clear / Contains / IndexOf / CopyTo / NotifyChanged()`；事件 `OnAdd(T, int) / OnChange(T old, T new, int) / OnRemove(T, int)`，实现 `IList<T>` |
-| `SyncMap<TKey,TValue>` | `Count / this[key] / Add / Remove / Clear / ContainsKey / TryGetValue / Keys / Values / NotifyChanged()`；事件 `OnAdd(TKey, TValue) / OnChange(TKey, TValue old, TValue new) / OnRemove(TKey, TValue)`，实现 `IDictionary<TKey,TValue>` |
+| `SyncObject` | 生成成员：`FieldCount / UsedFieldCount / IsFieldUsed / WriteField / ReadField / WriteInline / ReadInline / WriteInlineChanged / SameAs / CloneSync / NotifyAllFields`；手写可用：`MarkAllDirty() / MarkFieldDirty(fieldId) / RaiseFieldChanged(fieldId, oldValue, newValue)`；生成事件：全字段 `XxxChanged(new,old)` |
+| `StateRoot` | `Add<T>(T) / RequestFull() / TryBuildPatch(out byte[] bytes) / ApplyPatch(byte[] bytes) / ApplyPatch(byte[] bytes, Action beforeDispatch) / MarkDirty(ushort objectId) / Version / ObjectCount` |
+| `SyncList<T>` | `Count / this[i] / Add / Insert / RemoveAt / Remove / Clear / Contains / IndexOf / CopyTo / NotifyChanged() / NotifyItemChanged(int)`；事件 `OnAdd(int, T) / OnChange(int, T old, T new) / OnRemove(int, T)`，实现 `IList<T>` |
+| `SyncMap<TKey,TValue>` | `Count / this[key] / Add / Remove / Clear / ContainsKey / TryGetValue / Keys / Values / NotifyChanged() / NotifyEntryChanged(TKey)`；事件 `OnAdd(TKey, TValue) / OnChange(TKey, TValue old, TValue new) / OnRemove(TKey, TValue)`，实现 `IDictionary<TKey,TValue>` |
 | `SyncWriter` / `SyncReader` | `WriteByte/Bool/VarUInt/VarInt/VarULong/VarLong/Float/Double/String`；`ReadXxx / HasMore / Position`；`SyncWriter.Full` |
-| `SyncDispatch` | `IsApplying`（补丁应用期标记） |
+| `SyncDispatch` | `IsApplying / IsSilent / Batch(Action) / Silent(Action) / OnDispatchError` |
 
 完整说明见 `references/api.md`。
 
 ## 7. 源生成器与诊断
 
 - 源码在 `SourceGenerator~/`，产物 `Analyzer/StateSync.SourceGenerator.dll`（Roslyn 4.3，`RoslynAnalyzer` 标签）。改源码后：`cd SourceGenerator~ && dotnet build -c Release` 自动复制到 `Analyzer/`。
-- 对 `[StateObject] partial class` 生成：`FieldCount / UsedFieldCount / IsFieldUsed / WriteField / ReadField / WriteInline / ReadInline / WriteInlineChanged / SameAs / CloneSync`、标量 `XxxChanged` 事件、`ISyncContainerHost`（绑定初始 `SyncList`/`SyncMap`）。
+- 对 `[StateObject] partial class` 生成：`FieldCount / UsedFieldCount / IsFieldUsed / WriteField / ReadField / WriteInline / ReadInline / WriteInlineChanged / SameAs / CloneSync / NotifyAllFields`、全字段 `XxxChanged(new,old)` 事件、`ISyncContainerHost`（绑定初始 `SyncList`/`SyncMap`）。
 - 诊断：
   - `STATESYNC001`：同一类 fieldId 重复；
   - `STATESYNC002`：`[Sync]` 属性 setter 没有调用 `SetSync`；

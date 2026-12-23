@@ -18,12 +18,14 @@ namespace StateSync
         SyncObject? _owner;
         int _fieldId;
 
-        public event Action<T, int>? OnAdd;
+        /// <summary>新增元素时触发：参数 (index, item)。</summary>
+        public event Action<int, T>? OnAdd;
 
-        /// <summary>元素被**新增**替换时触发：参数 (oldValue, newValue, index)。</summary>
-        public event Action<T, T, int>? OnChange;
+        /// <summary>已有下标的元素被替换或原地标记变化时触发：参数 (index, oldValue, newValue)。</summary>
+        public event Action<int, T, T>? OnChange;
 
-        public event Action<T, int>? OnRemove;
+        /// <summary>移除元素时触发：参数 (index, item)。</summary>
+        public event Action<int, T>? OnRemove;
 
         public void Bind(SyncObject owner, int fieldId)
         {
@@ -34,7 +36,20 @@ namespace StateSync
         /// <summary>通知所属字段内容已变化（就地改了元素对象的字段后调用）。</summary>
         public void NotifyChanged()
         {
-            if (!SyncDispatch.IsApplying) _owner?.MarkFieldDirty(_fieldId);
+            if (!SyncDispatch.IsApplying && !SyncDispatch.IsSilent) _owner?.MarkFieldDirty(_fieldId);
+        }
+
+        /// <summary>元素实例原地被修改后触发该下标的 OnChange(index, oldValue, newValue)（old/new 为同一实例）。</summary>
+        public void NotifyItemChanged(int index)
+        {
+            if ((uint)index >= (uint)_items.Count) return;
+
+            if (OnChange != null)
+            {
+                var item = _items[index];
+                var callback = OnChange;
+                SyncDispatch.Enqueue(() => callback(index, item, item));
+            }
         }
 
         public int Count => _items.Count;
@@ -54,7 +69,7 @@ namespace StateSync
                 if (OnChange != null)
                 {
                     var callback = OnChange;
-                    SyncDispatch.Enqueue(() => callback(old, value, index));
+                    SyncDispatch.Enqueue(() => callback(index, old, value));
                 }
             }
         }
@@ -67,7 +82,7 @@ namespace StateSync
             if (OnAdd != null)
             {
                 var callback = OnAdd;
-                SyncDispatch.Enqueue(() => callback(item, index));
+                SyncDispatch.Enqueue(() => callback(index, item));
             }
         }
 
@@ -78,7 +93,7 @@ namespace StateSync
             if (OnAdd != null)
             {
                 var callback = OnAdd;
-                SyncDispatch.Enqueue(() => callback(item, index));
+                SyncDispatch.Enqueue(() => callback(index, item));
             }
         }
 
@@ -90,7 +105,7 @@ namespace StateSync
             if (OnRemove != null)
             {
                 var callback = OnRemove;
-                SyncDispatch.Enqueue(() => callback(item, index));
+                SyncDispatch.Enqueue(() => callback(index, item));
             }
         }
 
@@ -117,7 +132,7 @@ namespace StateSync
                 {
                     var item = removed[i];
                     var index = i;
-                    SyncDispatch.Enqueue(() => callback(item, index));
+                    SyncDispatch.Enqueue(() => callback(index, item));
                 }
             }
         }

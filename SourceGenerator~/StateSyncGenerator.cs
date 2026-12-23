@@ -90,7 +90,10 @@ namespace StateSync.SourceGenerator
             public string? Namespace;
             public string Name = "";
             public string Accessibility = "";
-            public List<FieldModel> Fields = new();
+            public bool HasBaseList;
+            public bool HasStateObjectBase;
+            public List<FieldModel> Fields = new();       // 自身 + 继承字段（按 fieldId 排序）
+            public List<FieldModel> OwnFields = new();    // 仅当前类声明的字段
             public List<Diagnostic> Diagnostics = new();
         }
 
@@ -104,12 +107,17 @@ namespace StateSync.SourceGenerator
                 .OfType<ClassDeclarationSyntax>()
                 .Any(c => c.Modifiers.Any(SyntaxKind.PartialKeyword));
 
+            var syntaxParts = symbol.DeclaringSyntaxReferences
+                .Select(r => r.GetSyntax())
+                .OfType<ClassDeclarationSyntax>()
+                .ToList();
             var result = new ClassModel
             {
                 Namespace = symbol.ContainingNamespace?.IsGlobalNamespace == true ? null : symbol.ContainingNamespace?.ToDisplayString(),
                 Name = symbol.Name,
                 Accessibility = symbol.DeclaredAccessibility == Accessibility.Public ? "public "
                     : symbol.DeclaredAccessibility == Accessibility.Internal ? "internal " : "",
+                HasBaseList = syntaxParts.Any(c => c.BaseList != null && c.BaseList.Types.Count > 0),
             };
 
             if (!isPartial)
@@ -120,6 +128,31 @@ namespace StateSync.SourceGenerator
             }
 
             var seen = new Dictionary<int, string>();
+
+            // 继承支持：沿基类链收集已标 [StateObject] 的基类上的 [Sync] 字段（基类自身生成代码负责那些字段的读与事件）。
+            for (var baseType = symbol.BaseType; baseType != null && baseType.SpecialType != SpecialType.System_Object; baseType = baseType.BaseType)
+            {
+                if (FindAttribute(baseType, StateObjectAttribute) != null)
+                {
+                    result.HasStateObjectBase = true;
+                }
+
+                foreach (var member in baseType.GetMembers())
+                {
+                    if (member is not IPropertySymbol baseProperty) continue;
+                    if (FindAttribute(baseProperty, SyncAttribute) is not { } baseAttribute) continue;
+
+                    var baseFieldId = (int)baseAttribute.ConstructorArguments[0].Value!;
+                    if (baseFieldId < 0 || baseFieldId > 255) continue;
+                    if (seen.ContainsKey(baseFieldId)) continue;
+
+                    var baseField = BuildField(baseProperty, baseFieldId, out _);
+                    if (baseField == null) continue;
+                    seen[baseFieldId] = baseProperty.Name;
+                    result.Fields.Add(baseField);
+                }
+            }
+
             var semanticModel = context.SemanticModel;
 
             foreach (var member in symbol.GetMembers())
@@ -152,9 +185,11 @@ namespace StateSync.SourceGenerator
 
                 seen[fieldId] = property.Name;
                 result.Fields.Add(field);
+                result.OwnFields.Add(field);
             }
 
             result.Fields.Sort((a, b) => a.Id.CompareTo(b.Id));
+            result.OwnFields.Sort((a, b) => a.Id.CompareTo(b.Id));
             model = result;
             return true;
         }
@@ -413,10 +448,19 @@ namespace StateSync.SourceGenerator
                 sb.AppendLine("{");
             }
 
-            sb.Append("    ").Append(model.Accessibility).Append("partial class ").Append(model.Name).Append(" : global::StateSync.SyncObject");
-            if (hasContainers) sb.Append(", global::StateSync.ISyncContainerHost");
+            sb.Append("    ").Append(model.Accessibility).Append("partial class ").Append(model.Name);
+            if (!model.HasBaseList)
+            {
+                sb.Append(" : global::StateSync.SyncObject");
+                if (hasContainers) sb.Append(", global::StateSync.ISyncContainerHost");
+            }
+            else if (hasContainers)
+            {
+                sb.Append(" : global::StateSync.ISyncContainerHost");
+            }
             sb.AppendLine();
             sb.AppendLine("    {");
+            sb.AppendLine();
 
             var fieldCount = model.Fields[model.Fields.Count - 1].Id + 1;
             sb.Append("        public override int FieldCount => ").Append(fieldCount).AppendLine(";");
@@ -453,18 +497,71 @@ namespace StateSync.SourceGenerator
 
         static void EmitEvents(StringBuilder sb, ClassModel model)
         {
-            var any = false;
-            foreach (var field in model.Fields)
+            // 每个同步字段都生成 Changed 事件：参数 (newValue, oldValue)；
+            // 标量是值变化，对象/集合字段表示字段被替换或其内容/子树被补丁更新（容器/对象实例原地复用）。
+            foreach (var field in model.OwnFields)
             {
-                if (field.Shape != Shape.Scalar) continue;
-                sb.Append("        /// <summary>字段 ").Append(field.Name).Append(" 变化时触发（参数：oldValue, newValue；在补丁整包应用后派发）。</summary>").AppendLine();
-                sb.Append("        public event global::System.Action<").Append(field.TypeName).Append(", ").Append(field.TypeName).Append(">? ").Append(field.Name).AppendLine("Changed;");
+                var valueType = FieldValueTypeName(field);
+                sb.Append("        /// <summary>字段 ").Append(field.Name).Append(" 变化事件（参数：newValue, oldValue；在补丁整包应用后派发）。</summary>").AppendLine();
+                sb.Append("        public event global::System.Action<").Append(valueType).Append(", ").Append(valueType).Append(">? ").Append(field.Name).AppendLine("Changed;");
                 sb.AppendLine();
-                any = true;
             }
 
-            if (any) sb.AppendLine();
+            sb.AppendLine("        protected override void OnSyncFieldChanged(int fieldId, object? oldValue, object? newValue)");
+            sb.AppendLine("        {");
+            sb.AppendLine("            switch (fieldId)");
+            sb.AppendLine("            {");
+            foreach (var field in model.OwnFields)
+            {
+                var valueType = FieldValueTypeName(field);
+                sb.Append("                case ").Append(field.Id).AppendLine(":");
+                sb.Append("                    { var __h = ").Append(field.Name).AppendLine("Changed;");
+                sb.AppendLine("                      if (__h != null)");
+                sb.AppendLine("                      {");
+                sb.Append("                          var __n = (").Append(valueType).AppendLine(")newValue!;");
+                sb.Append("                          var __o = (").Append(valueType).AppendLine(")oldValue!;");
+                sb.AppendLine("                          global::StateSync.SyncDispatch.Enqueue(() => __h(__n, __o));");
+                sb.AppendLine("                      }");
+                sb.AppendLine("                      break; }");
+            }
+
+            sb.AppendLine("                default:");
+            if (model.HasStateObjectBase)
+            {
+                sb.AppendLine("                    base.OnSyncFieldChanged(fieldId, oldValue, newValue);");
+            }
+            sb.AppendLine("                    break;");
+            sb.AppendLine("            }");
+            sb.AppendLine("        }");
+            sb.AppendLine();
+
+            sb.AppendLine("        public override void NotifyAllFields()");
+            sb.AppendLine("        {");
+            sb.AppendLine("            base.NotifyAllFields();");
+            foreach (var field in model.OwnFields)
+            {
+                sb.Append("            { var __h = ").Append(field.Name).AppendLine("Changed;");
+                sb.AppendLine("              if (__h != null)");
+                sb.AppendLine("              {");
+                sb.Append("                  var __v = ").Append(field.Name).AppendLine(";");
+                sb.AppendLine("                  global::StateSync.SyncDispatch.Enqueue(() => __h(__v, __v));");
+                sb.AppendLine("              } }");
+            }
+
+            sb.AppendLine("        }");
+            sb.AppendLine();
         }
+
+        static string FieldValueTypeName(FieldModel field) => field.Shape switch
+        {
+            Shape.Scalar => field.TypeName,
+            Shape.ObjectSingle => field.ElementTypeName,
+            Shape.ScalarList => $"global::StateSync.SyncList<{field.TypeName}>",
+            Shape.ObjectList => $"global::StateSync.SyncList<{field.ElementTypeName}>",
+            Shape.ScalarMap => $"global::StateSync.SyncMap<{MapKeyType(field)}, {field.TypeName}>",
+            Shape.ObjectMap => $"global::StateSync.SyncMap<{MapKeyType(field)}, {field.ElementTypeName}>",
+            _ => "object",
+        };
 
         static void EmitBindContainers(StringBuilder sb, ClassModel model, bool hasContainers)
         {
@@ -539,20 +636,14 @@ namespace StateSync.SourceGenerator
             sb.AppendLine("            switch (fieldId)");
             sb.AppendLine("            {");
 
-            foreach (var field in model.Fields)
+            foreach (var field in model.OwnFields)
             {
                 sb.Append("                case ").Append(field.Id).AppendLine(": {");
 
                 switch (field.Shape)
                 {
                     case Shape.Scalar:
-                        sb.Append("                    var __v = ").Append(ReadExpr(field)).AppendLine(";");
-                        sb.Append("                    var __old = ").Append(field.Name).AppendLine(";");
-                        sb.Append("                    if (!global::System.Collections.Generic.EqualityComparer<").Append(field.TypeName).AppendLine(">.Default.Equals(__old, __v))");
-                        sb.AppendLine("                    {");
-                        sb.Append("                        ").Append(field.Name).AppendLine(" = __v;");
-                        sb.Append("                        if (").Append(field.Name).AppendLine("Changed != null) { var __h = " + field.Name + "Changed; global::StateSync.SyncDispatch.Enqueue(() => __h(__old, __v)); }");
-                        sb.AppendLine("                    }");
+                        sb.Append("                    ").Append(field.Name).Append(" = ").Append(ReadExpr(field)).AppendLine(";");
                         sb.AppendLine("                    break;");
                         sb.AppendLine("                }");
                         continue;
@@ -580,12 +671,14 @@ namespace StateSync.SourceGenerator
                         sb.Append("                            __list[__idx] = ").Append(ReadExpr(field)).AppendLine(";");
                         sb.AppendLine("                        }");
                         sb.AppendLine("                    }");
+                        sb.Append("                    RaiseFieldChanged(").Append(field.Id).AppendLine(", __list, __list);");
                         break;
 
                     case Shape.ObjectSingle:
                         sb.Append("                    var __obj = ").Append(field.Name).AppendLine(";");
                         sb.Append("                    if (__obj == null) { __obj = new ").Append(field.ElementTypeName).Append("(); ").Append(field.Name).AppendLine(" = __obj; }");
                         sb.AppendLine("                    __obj.ReadInline(reader);");
+                        sb.Append("                    RaiseFieldChanged(").Append(field.Id).AppendLine(", __obj, __obj);");
                         break;
 
                     case Shape.ObjectList:
@@ -596,7 +689,7 @@ namespace StateSync.SourceGenerator
                         sb.AppendLine("                        var __c = (int)reader.ReadVarUInt();");
                         sb.AppendLine("                        for (var __i = 0; __i < __c; __i++)");
                         sb.AppendLine("                        {");
-                        sb.Append("                            if (__i < __olist.Count && __olist[__i] != null) { __olist[__i].ReadInline(reader); }");
+                        sb.AppendLine("                            if (__i < __olist.Count && __olist[__i] != null) { __olist[__i].ReadInline(reader); __olist.NotifyItemChanged(__i); }");
                         sb.AppendLine("                            else");
                         sb.AppendLine("                            {");
                         sb.Append("                                var __e = new ").Append(field.ElementTypeName).AppendLine("();");
@@ -614,8 +707,10 @@ namespace StateSync.SourceGenerator
                         sb.AppendLine("                            var __idx = (int)reader.ReadVarUInt();");
                         sb.Append("                            if (__idx < 0 || __idx >= __olist.Count) throw new global::System.IO.InvalidDataException($\"差量下标越界 fieldId=").Append(field.Id).AppendLine(" index={__idx} count={__olist.Count}\");");
                         sb.AppendLine("                            __olist[__idx].ReadInline(reader);");
+                        sb.AppendLine("                            __olist.NotifyItemChanged(__idx);");
                         sb.AppendLine("                        }");
                         sb.AppendLine("                    }");
+                        sb.Append("                    RaiseFieldChanged(").Append(field.Id).AppendLine(", __olist, __olist);");
                         break;
 
                     case Shape.ScalarMap:
@@ -628,6 +723,7 @@ namespace StateSync.SourceGenerator
                         sb.Append("                        ").AppendLine(ReadMapKey(field, "__key"));
                         sb.Append("                        __map[__key] = ").Append(ReadExpr(field)).AppendLine(";");
                         sb.AppendLine("                    }");
+                        sb.Append("                    RaiseFieldChanged(").Append(field.Id).AppendLine(", __map, __map);");
                         break;
 
                     case Shape.ObjectMap:
@@ -641,6 +737,7 @@ namespace StateSync.SourceGenerator
                         sb.AppendLine("                        if (__omap.TryGetValue(__key, out var __item) && __item != null)");
                         sb.AppendLine("                        {");
                         sb.AppendLine("                            __item.ReadInline(reader);");
+                        sb.AppendLine("                            __omap.NotifyEntryChanged(__key);");
                         sb.AppendLine("                        }");
                         sb.AppendLine("                        else");
                         sb.AppendLine("                        {");
@@ -649,6 +746,7 @@ namespace StateSync.SourceGenerator
                         sb.AppendLine("                            __omap[__key] = __e;");
                         sb.AppendLine("                        }");
                         sb.AppendLine("                    }");
+                        sb.Append("                    RaiseFieldChanged(").Append(field.Id).AppendLine(", __omap, __omap);");
                         break;
                 }
 
@@ -657,7 +755,15 @@ namespace StateSync.SourceGenerator
             }
 
             sb.AppendLine("                default:");
-            sb.Append("                    throw new global::System.IO.InvalidDataException($\"未知 fieldId={fieldId} on ").Append(model.Name).AppendLine("\");");
+            if (model.HasStateObjectBase)
+            {
+                sb.AppendLine("                    base.ReadField(reader, fieldId);");
+                sb.AppendLine("                    break;");
+            }
+            else
+            {
+                sb.Append("                    throw new global::System.IO.InvalidDataException($\"未知 fieldId={fieldId} on ").Append(model.Name).AppendLine("\");");
+            }
             sb.AppendLine("            }");
             sb.AppendLine("        }");
             sb.AppendLine();

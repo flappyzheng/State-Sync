@@ -64,15 +64,16 @@ op*:
 | 成员 | 说明 |
 | --- | --- |
 | `int Count` / `T this[int index]` | 索引 setter 值不同才触发 `OnChange` |
-| `Add(T)` / `Insert(int, T)` | 触发 `OnAdd(item, index)` |
-| `RemoveAt(int)` / `Remove(T)` | 触发 `OnRemove(item, index)` |
+| `Add(T)` / `Insert(int, T)` | 触发 `OnAdd(index, item)` |
+| `RemoveAt(int)` / `Remove(T)` | 触发 `OnRemove(index, item)` |
 | `Clear()` | 逐个触发 `OnRemove`（倒序） |
 | `Contains / IndexOf / CopyTo / GetEnumerator` | 标准列表能力 |
 | `NotifyChanged()` | 元素对象内部字段被就地修改后调用，置脏所属字段 |
+| `NotifyItemChanged(int index)` | 元素实例原地被修改后触发该下标的 `OnChange`（生成代码/自定义传输使用） |
 | `Bind(SyncObject owner, int fieldId)` | 框架/`SetSync`/`ISyncContainerHost` 调用，业务不用手动调 |
-| 事件 `Action<T,int> OnAdd` | `(item, index)` |
-| 事件 `Action<T,T,int> OnChange` | `(oldValue, newValue, index)` |
-| 事件 `Action<T,int> OnRemove` | `(item, index)` |
+| 事件 `Action<int,T> OnAdd` | `(index, item)` |
+| 事件 `Action<int,T,T> OnChange` | `(index, oldValue, newValue)` |
+| 事件 `Action<int,T> OnRemove` | `(index, item)` |
 
 ### SyncMap<TKey, TValue>（`where TKey : notnull`，实现 `IDictionary<TKey, TValue>`）
 
@@ -83,6 +84,7 @@ op*:
 | `Remove(TKey)` / `Clear()` | 触发 `OnRemove`（注意：删除不会同步到对端，仅本地操作） |
 | `ContainsKey / TryGetValue / GetEnumerator` | 标准字典能力 |
 | `NotifyChanged()` | 改对象值内部字段后置脏所属字段 |
+| `NotifyEntryChanged(TKey key)` | 已有键的对象值原地被修改后触发 `OnChange`（生成代码/自定义传输使用） |
 | 事件 `Action<TKey,TValue> OnAdd` | `(key, value)` |
 | 事件 `Action<TKey,TValue,TValue> OnChange` | `(key, oldValue, newValue)` |
 | 事件 `Action<TKey,TValue> OnRemove` | `(key, value)` |
@@ -91,10 +93,14 @@ op*:
 
 ## 5. 事件与派发时序 `SyncDispatch`
 
-- 应用补丁时 `ApplyPatch` 调 `SyncDispatch.Begin()`，期间生成代码和集合事件不会立即执行，而是入队；
+- 应用补丁时 `ApplyPatch` 调 `SyncDispatch.Batch(...)`，期间生成代码和集合事件不会立即执行，而是入队；
 - 整包应用成功 → `End()` 按入队顺序派发所有事件；应用失败 → `Abort()` 丢弃队列并重新抛出异常；
+- `ApplyPatch(bytes, beforeDispatch)` 在整包落地后、事件派发前回调 `beforeDispatch`，用于把最新状态投影到其它系统；
+- `SyncDispatch.Batch(Action)` / `SyncDispatch.Silent(Action)`：自定义传输（如 JSON 快照）可复用批量派发 / 静默灌数据语义；
+- `SyncDispatch.OnDispatchError`：设置后单个回调异常不会中断整包派发；
 - `SyncDispatch.IsApplying` 期间 `SetSync` 与集合 `NotifyChanged` 不置脏，保证客户端不会把收到的数据当成本地修改；
 - 非应用期（本地修改集合或直接 `ReadField`）事件立即执行。
+- `SyncObject.NotifyAllFields()`：按 `(当前值, 当前值)` 触发全部字段（含继承字段）的 `Changed` 事件，用于快照类传输应用首包。
 
 ## 6. 生成成员一览（每个 `[StateObject]`）
 
@@ -109,7 +115,7 @@ op*:
 | `WriteInlineChanged(writer, previous)` | 只写与 `previous` 不同的字段（同内联格式） |
 | `SameAs(SyncObject other)` | 内容比较（标签量 `EqualityComparer`、嵌套 `SameAs`、集合内容比较） |
 | `CloneSync()` | 浅拷贝同步字段（集合/嵌套对象深拷贝一层，用于 shadow 快照） |
-| `XxxChanged` 事件 | 仅标量字段生成：`Action<T, T>` (oldValue, newValue) |
+| `XxxChanged` 事件 | 每个 `[Sync]` 字段都生成：`Action<T, T>` `(newValue, oldValue)`；嵌套对象/集合字段更新时 new/old 为原地复用实例 |
 | `ISyncContainerHost.BindSyncContainers()` | 有容器字段时显式实现，`StateRoot.Add` 调用 |
 
 ## 7. 诊断码

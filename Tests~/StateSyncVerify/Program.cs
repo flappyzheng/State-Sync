@@ -81,6 +81,29 @@ namespace StateSyncVerify
         public TestRank Rank { get => _rank; set => SetSync(12, ref _rank, value); }
     }
 
+
+    [StateObject]
+    public partial class TestBaseState
+    {
+        private int _code;
+
+        [Sync(0)]
+        public int Code { get => _code; set => SetSync(0, ref _code, value); }
+    }
+
+    [StateObject]
+    public partial class TestDerivedState : TestBaseState
+    {
+        private int _extra;
+        private SyncList<int> _items = new SyncList<int>();
+
+        [Sync(1)]
+        public int Extra { get => _extra; set => SetSync(1, ref _extra, value); }
+
+        [Sync(2)]
+        public SyncList<int> Items { get => _items; set => SetSync(2, ref _items, value); }
+    }
+
     public static class Program
     {
         private static int _passed;
@@ -146,6 +169,12 @@ namespace StateSyncVerify
             TestFullRequestVersion();
             TestScalarListDeltaMode();
             TestUninitializedContainers();
+            TestDerivedStateObject();
+            TestFieldChangedEvents();
+            TestObjectElementChangeEvents();
+            TestNotifyAllFields();
+            TestBatchAndSilent();
+            TestDerivedStateEvents();
 
             Console.WriteLine($"StateSync verify: {_passed} passed, {_failed} failed");
             return _failed == 0 ? 0 : 1;
@@ -245,9 +274,9 @@ namespace StateSyncVerify
             var added = new List<int>();
             var removed = new List<int>();
             var changed = new List<(int oldValue, int newValue, int index)>();
-            tplayer.GroupIds.OnAdd += (item, index) => added.Add(item);
-            tplayer.GroupIds.OnRemove += (item, index) => removed.Add(item);
-            tplayer.GroupIds.OnChange += (oldValue, newValue, index) => changed.Add((oldValue, newValue, index));
+            tplayer.GroupIds.OnAdd += (index, item) => added.Add(item);
+            tplayer.GroupIds.OnRemove += (index, item) => removed.Add(item);
+            tplayer.GroupIds.OnChange += (index, oldValue, newValue) => changed.Add((oldValue, newValue, index));
 
             var source = new StateRoot();
             var player = source.Add(new TestPlayer());
@@ -350,12 +379,12 @@ namespace StateSyncVerify
 
             string? nameSeenInCoinHandler = null;
             var order = new List<string>();
-            tplayer.CoinChanged += (oldValue, newValue) =>
+            tplayer.CoinChanged += (newValue, oldValue) =>
             {
                 nameSeenInCoinHandler = tplayer.Name;
                 order.Add("coin");
             };
-            tplayer.NameChanged += (oldValue, newValue) => order.Add("name");
+            tplayer.NameChanged += (newValue, oldValue) => order.Add("name");
 
             source.RequestFull();
             source.TryBuildPatch(out _);
@@ -513,6 +542,200 @@ namespace StateSyncVerify
             target.ApplyPatch(mapDiff);
             Check(tplayer.Bag.Count == 1 && tplayer.Bag["a"] == 1, "null container created on client");
         }
+
+        private static void TestDerivedStateObject()
+        {
+            var sourceRoot = new StateRoot();
+            var source = sourceRoot.Add(new TestDerivedState());
+            source.Code = 1;
+            source.Extra = 2;
+            source.Items.Add(3);
+            sourceRoot.RequestFull();
+            Check(sourceRoot.TryBuildPatch(out var full), "derived state full patch");
+
+            var targetRoot = new StateRoot();
+            var target = targetRoot.Add(new TestDerivedState());
+            targetRoot.ApplyPatch(full);
+            Check(target.Code == 1 && target.Extra == 2 && target.Items.Count == 1 && target.Items[0] == 3, "derived state full roundtrip");
+
+            source.Code = 4;
+            source.Extra = 5;
+            source.Items.Add(6);
+            Check(sourceRoot.TryBuildPatch(out var diff), "derived state diff patch");
+            targetRoot.ApplyPatch(diff);
+            Check(target.Code == 4 && target.Extra == 5 && target.Items.Count == 2 && target.Items[1] == 6, "derived state diff roundtrip");
+        }
+
+
+        private static void TestFieldChangedEvents()
+        {
+            var (source, player) = BuildSource();
+            source.RequestFull();
+            source.TryBuildPatch(out var full);
+
+            var (target, tplayer) = BuildTarget();
+            var events = new List<string>();
+            long coinNew = -1, coinOld = -1;
+            string? nameNew = null;
+            tplayer.CoinChanged += (newValue, oldValue) => { events.Add("coin"); coinNew = newValue; coinOld = oldValue; };
+            tplayer.NameChanged += (newValue, oldValue) => { events.Add("name"); nameNew = newValue; };
+            tplayer.PrimaryChanged += (newValue, oldValue) => events.Add("primary");
+            tplayer.RolesChanged += (newValue, oldValue) => events.Add("roles");
+            tplayer.Roles.OnAdd += (index, role) => events.Add("role_add:" + role.RoleId);
+            tplayer.GroupIdsChanged += (newValue, oldValue) => events.Add("groupIds");
+            tplayer.ShardsChanged += (newValue, oldValue) => events.Add("shards");
+            tplayer.RoleMapChanged += (newValue, oldValue) => events.Add("roleMap");
+
+            target.ApplyPatch(full);
+
+            Check(coinNew == 10000 && coinOld == 0, "scalar Changed receives (newValue, oldValue)");
+            Check(nameNew == "玩家一", "string Changed receives new value");
+            Check(events.Contains("primary"), "object field Changed fired on full apply");
+            Check(events.Contains("roles") && events.Contains("role_add:10001") && events.Contains("role_add:20003"), "list field Changed + OnAdd fired on full apply");
+            Check(events.Contains("groupIds") && events.Contains("shards") && events.Contains("roleMap"), "collection field Changed events fired on full apply");
+
+            var before = events.Count;
+            tplayer.Coin = 10000;
+            Check(events.Count == before, "assigning same scalar value emits no Changed event");
+            tplayer.Coin = 12345;
+            Check(coinNew == 12345 && coinOld == 10000, "local setter emits Changed(new, old)");
+        }
+
+        private static void TestObjectElementChangeEvents()
+        {
+            var (source, player) = BuildSource();
+            var (target, tplayer) = BuildTarget();
+            source.RequestFull();
+            source.TryBuildPatch(out var full);
+            target.ApplyPatch(full);
+
+            var listChanged = new List<(int index, TestRole item)>();
+            var mapChanged = new List<(string key, TestRole item)>();
+            var listFieldChanged = 0;
+            var mapFieldChanged = 0;
+            tplayer.Roles.OnChange += (index, oldValue, newValue) => listChanged.Add((index, newValue));
+            tplayer.RolesChanged += (newValue, oldValue) => listFieldChanged++;
+            tplayer.RoleMap.OnChange += (key, oldValue, newValue) => mapChanged.Add((key, newValue));
+            tplayer.RoleMapChanged += (newValue, oldValue) => mapFieldChanged++;
+
+            player.Roles[1].Level = 6;
+            player.Roles.NotifyChanged();
+            player.RoleMap["main"].Level = 9;
+            player.RoleMap.NotifyChanged();
+            source.TryBuildPatch(out var diff);
+            target.ApplyPatch(diff);
+
+            Check(tplayer.Roles[1].Level == 6, "object list delta applied");
+            Check(listChanged.Count == 1 && listChanged[0].index == 1 && ReferenceEquals(listChanged[0].item, tplayer.Roles[1]), "object list OnChange(index, old, new) fired");
+            Check(tplayer.RoleMap["main"].Level == 9, "object map delta applied");
+            Check(mapChanged.Count == 1 && mapChanged[0].key == "main" && ReferenceEquals(mapChanged[0].item, tplayer.RoleMap["main"]), "object map OnChange(key, old, new) fired");
+            Check(listFieldChanged == 1 && mapFieldChanged == 1, "parent collection field Changed fired once per patch");
+        }
+
+        private static void TestNotifyAllFields()
+        {
+            var (_, player) = BuildTarget();
+            player.Coin = 7;
+            player.Name = "n";
+
+            var fired = new List<string>();
+            var coinArgs = (newValue: 0L, oldValue: 0L);
+            player.CoinChanged += (newValue, oldValue) => { fired.Add("coin"); coinArgs = (newValue, oldValue); };
+            player.NameChanged += (newValue, oldValue) => fired.Add("name");
+            player.PrimaryChanged += (newValue, oldValue) => fired.Add("primary");
+            player.RolesChanged += (newValue, oldValue) => fired.Add("roles");
+            player.GroupIdsChanged += (newValue, oldValue) => fired.Add("groupIds");
+            player.ShardsChanged += (newValue, oldValue) => fired.Add("shards");
+            player.RoleMapChanged += (newValue, oldValue) => fired.Add("roleMap");
+            player.RankChanged += (newValue, oldValue) => fired.Add("rank");
+
+            player.NotifyAllFields();
+
+            Check(fired.Contains("coin") && fired.Contains("name") && fired.Contains("primary") && fired.Contains("roles")
+                && fired.Contains("groupIds") && fired.Contains("shards") && fired.Contains("roleMap") && fired.Contains("rank"),
+                "NotifyAllFields fires every field event");
+            Check(coinArgs.newValue == 7 && coinArgs.oldValue == 7, "NotifyAllFields passes (value, value)");
+        }
+
+        private static void TestBatchAndSilent()
+        {
+            var (_, player) = BuildTarget();
+            player.Coin = 1;
+            player.Name = "a";
+
+            var order = new List<string>();
+            string? coinSawName = null;
+            long coinNew = 0;
+            player.CoinChanged += (newValue, oldValue) => { order.Add("coin:" + newValue); coinNew = newValue; coinSawName = player.Name; };
+            player.NameChanged += (newValue, oldValue) => order.Add("name:" + newValue);
+
+            SyncDispatch.Batch(() =>
+            {
+                player.Coin = 2;
+                player.Name = "b";
+                Check(order.Count == 0, "Batch defers events until completion");
+            });
+            Check(coinNew == 2 && coinSawName == "b", "Batch handlers see whole batch applied");
+            Check(order.Count == 2 && order[0] == "coin:2" && order[1] == "name:b", "Batch events dispatched in order");
+
+            order.Clear();
+            SyncDispatch.Silent(() =>
+            {
+                player.Coin = 3;
+                player.Name = "c";
+            });
+            Check(order.Count == 0 && player.Coin == 3 && player.Name == "c", "Silent applies values without events");
+
+            var (silentRoot, silentPlayer) = BuildTarget();
+            silentRoot.RequestFull();
+            silentRoot.TryBuildPatch(out _);
+            SyncDispatch.Silent(() => { silentPlayer.Coin = 5; });
+            Check(silentPlayer.Coin == 5 && !silentRoot.TryBuildPatch(out _), "Silent does not dirty state");
+
+            var threw = false;
+            try
+            {
+                SyncDispatch.Batch(() =>
+                {
+                    player.Coin = 4;
+                    throw new InvalidOperationException("boom");
+                });
+            }
+            catch (InvalidOperationException)
+            {
+                threw = true;
+            }
+            Check(threw && order.Count == 0, "failed Batch aborts queued events");
+        }
+
+        private static void TestDerivedStateEvents()
+        {
+            var root = new StateRoot();
+            var state = root.Add(new TestDerivedState());
+            state.Code = 1;
+            state.Extra = 2;
+            state.Items.Add(3);
+            root.RequestFull();
+            root.TryBuildPatch(out var full);
+
+            var targetRoot = new StateRoot();
+            var target = targetRoot.Add(new TestDerivedState());
+            var fired = new List<string>();
+            target.CodeChanged += (newValue, oldValue) => fired.Add("code:" + newValue);
+            target.ExtraChanged += (newValue, oldValue) => fired.Add("extra:" + newValue);
+            target.ItemsChanged += (newValue, oldValue) => fired.Add("items");
+            targetRoot.ApplyPatch(full);
+            Check(fired.Contains("code:1") && fired.Contains("extra:2") && fired.Contains("items"), "derived class base + own events fired");
+
+            fired.Clear();
+            state.Code = 4;
+            state.Extra = 5;
+            root.TryBuildPatch(out var diff);
+            targetRoot.ApplyPatch(diff);
+            Check(target.Code == 4 && target.Extra == 5, "derived state delta values");
+            Check(fired.Count == 2 && fired.Contains("code:4") && fired.Contains("extra:5"), "derived events dispatch for base and own fields");
+        }
+
     }
 
     [StateObject]

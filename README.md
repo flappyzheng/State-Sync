@@ -7,7 +7,7 @@ Colyseus Schema 风格的状态同步框架（Unity UPM 包 + 纯 C# 核心可�
 - `[StateObject]` + `[Sync(fieldId)]`：属性驱动的状态类，两端共用同一份类定义；
 - 改属性即标脏（`SetSync` 值相等不置脏），`TryBuildPatch` 只下发变化字段的二进制差量；
 - `SyncList<T>` / `SyncMap<TKey, TValue>`：集合自动标脏、服务端元素级/键级差量下发，客户端复用原实例并触发 `OnAdd / OnChange / OnRemove`；
-- 源生成器（Roslyn）：为零反射生成全部读写/差量/克隆代码与标量 `XxxChanged` 事件，`partial` 类即用；
+- 源生成器（Roslyn）：为零反射生成全部读写/差量/克隆代码与全字段 `XxxChanged` 事件，`partial` 类即用；
 - 补丁格式：`flags(1B) + version + op*`（varint/zigzag，改一个 `long` 字段约 6~12 字节）；支持全量重发（`RequestFull`）做重连/版本断档自愈；
 - 与传输层无关：`byte[]` 补丁可走 WebSocket、TCP、KCP（NetSync）、Fantasy 消息、HTTP 或本地回环。
 
@@ -86,9 +86,9 @@ if (root.TryBuildPatch(out var diff)) SendToClient(diff);   // 6~12 字节
 var root = new StateRoot();
 var player = root.Add(new PlayerState());
 
-player.CoinChanged += (oldValue, newValue) => UpdateCoinUI(newValue);
-player.Roles.OnAdd += (role, index) => AddRoleUI(role);
-player.Roles.OnRemove += (role, index) => RemoveRoleUI(role);
+player.CoinChanged += (newValue, oldValue) => UpdateCoinUI(newValue);
+player.Roles.OnAdd += (index, role) => AddRoleUI(role);
+player.Roles.OnRemove += (index, role) => RemoveRoleUI(role);
 player.Shards.OnChange += (key, oldValue, newValue) => UpdateShardUI(key, newValue);
 
 root.ApplyPatch(bytes);                     // 收到服务器补丁；事件在整包应用完后派发
@@ -98,10 +98,12 @@ root.ApplyPatch(bytes);                     // 收到服务器补丁；事件在
 
 | 字段类型 | 说明 |
 | --- | --- |
-| `bool` / `int` / `long` / `float` / `double` / `string` / `enum` | 标量，值相等不置脏；生成 `XxxChanged(old, new)` 事件 |
-| `SyncList<T>`（T 为标量或 `[StateObject]`） | 列表；服务端元素级差量，客户端复用实例并触发 `OnAdd / OnChange / OnRemove` |
-| `SyncMap<TKey, TValue>`（TKey 为 `int`/`string`，TValue 为标量或 `[StateObject]`） | 字典；服务端键级差量，客户端触发 `OnAdd / OnChange / OnRemove`；只同步增/改，不删键 |
-| 单个 `[StateObject]` 类型属性 | 嵌套对象，整块内联编码，客户端原地更新 |
+| `bool` / `int` / `long` / `float` / `double` / `string` / `enum` | 标量，值相等不置脏；生成 `XxxChanged(newValue, oldValue)` 事件 |
+| `SyncList<T>`（T 为标量或 `[StateObject]`） | 列表；服务端元素级差量，客户端复用实例并触发 `OnAdd(index, item) / OnChange(index, old, new) / OnRemove(index, item)`；内容更新同时触发字段 `XxxChanged(newValue, oldValue)` |
+| `SyncMap<TKey, TValue>`（TKey 为 `int`/`string`，TValue 为标量或 `[StateObject]`） | 字典；服务端键级差量，客户端触发 `OnAdd(key, value) / OnChange(key, old, new) / OnRemove(key, value)`；内容更新同时触发字段 `XxxChanged(newValue, oldValue)`；只同步增/改，不删键 |
+| 单个 `[StateObject]` 类型属性 | 嵌套对象，整块内联编码，客户端原地更新；子树字段更新触发字段 `XxxChanged(newValue, oldValue)` |
+
+所有 `[Sync]` 字段（标量、嵌套对象、`SyncList`、`SyncMap`）都会生成 `XxxChanged` 事件，参数顺序统一为 `(newValue, oldValue)`；嵌套对象/集合字段更新时 new/old 为同一个原地复用实例。
 
 `fieldId` 取 0~255，可留空洞（例如复用 Colyseus schema 的 `[Type(index)]`，两边号码相同即可）。
 
@@ -118,7 +120,8 @@ root.ApplyPatch(bytes);                     // 收到服务器补丁；事件在
 ## 事件与补丁应用
 
 - 客户端 `XxxChanged` / `OnAdd` / `OnChange` / `OnRemove` 在 `StateRoot.ApplyPatch` 应用整包成功后**按顺序**派发（handler 看到的是完整新状态）；
-- 应用补丁期间（`SyncDispatch.IsApplying`）不会把客户端对象标脏；
+- `ApplyPatch(bytes, beforeDispatch)` 可在整包落地后、事件派发前把最新状态投影到其它系统（例如 ECS 组件）；
+- 应用补丁期间（`SyncDispatch.IsApplying`）不会把客户端对象标脏；`SyncDispatch.Batch(Action)` / `SyncDispatch.Silent(Action)` 供自定义传输（如 JSON 快照）对齐批量/静默语义；
 - 截断/非法包抛 `InvalidDataException`，半截状态不会触发事件；
 - 版本连续性：`StateRoot.Version` 是补丁版本号；客户端收到断档版本时可发 resync 命令，服务端 `RequestFull()` 重发全量。
 
@@ -152,7 +155,7 @@ StateSync/
 ```bash
 cd StateSync/Tests~/StateSyncVerify
 dotnet run -c Release
-# StateSync verify: 69 passed, 0 failed
+# StateSync verify: 96 passed, 0 failed
 ```
 
-覆盖：全量/标量差量/无变化不发包/空洞 fieldId、对象列表元素差量+增删回落、标量列表事件、标量/对象字典键级差量、元素内嵌套集合、事件延迟派发与顺序、截断/非法包拒绝、多字段同对象、全量重发版本、未初始化容器。
+覆盖：全量/标量差量/无变化不发包/空洞 fieldId、对象列表元素差量+增删回落、标量列表/字典/对象字典事件与差量、元素内嵌套集合、全字段 `Changed` 事件、`NotifyAllFields`、`Batch`/`Silent`（含静默不置脏）、事件延迟派发与顺序、截断/非法包拒绝、多字段同对象、全量重发版本、未初始化容器、派生类继承事件。

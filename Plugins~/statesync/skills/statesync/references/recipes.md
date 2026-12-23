@@ -48,13 +48,13 @@ state.Roles.Add(new RoleState { RoleId = 30001, Level = 1 });   // 尾部新增 
 state.Roles.RemoveAt(0);                                         // 删除 → 客户端按索引对齐更新 + 尾部 OnRemove
 
 // 客户端
-state.Roles.OnAdd += (role, index) => { /* 新元素实例，可缓存引用 */ };
-state.Roles.OnChange += (oldRole, newRole, index) => { /* 元素实例被替换（标量列表） */ };
-state.Roles.OnRemove += (role, index) => { /* 移除 UI 项 */ };
+state.Roles.OnAdd += (index, role) => { /* 新元素实例，可缓存引用 */ };
+state.Roles.OnChange += (index, oldRole, newRole) => { /* 元素实例被替换或原地更新 */ };
+state.Roles.OnRemove += (index, role) => { /* 移除 UI 项 */ };
 ```
 
 对象列表全量/差量应用时**复用已有元素实例**原地 `ReadInline`（元素字段变化触发元素自己的 `XxxChanged`）；新增元素时才触发列表 `OnAdd`，尾部删除触发 `OnRemove`。
-标量列表的 `OnChange(old, new, index)` 只在值变化时触发。
+标量列表的 `OnChange(index, old, new)` 只在值变化时触发；对象列表元素原地更新时 `OnChange` 的 old/new 为同一个实例。
 
 ## 4. 命令 + 补丁（服务端）
 
@@ -134,7 +134,7 @@ public sealed partial class PlayerState
 ```
 
 - 服务端 `player.Resource.Coin = 10` 不会自动置脏父字段（子对象不在 StateRoot）；改完调 `player.MarkFieldDirty(1)`，或直接 `player.Resource = new ResourceState { ... }` 触发 setter；
-- 客户端 `player.Resource` 始终是同一个实例，字段事件走 `player.Resource.CoinChanged`。
+- 客户端 `player.Resource` 始终是同一个实例，字段事件走 `player.Resource.CoinChanged(newValue, oldValue)`。
 
 ## 8. 自定义事件回放（immediate）
 
@@ -144,7 +144,7 @@ public sealed partial class PlayerState
 void Bind(PlayerState s)
 {
     UpdateCoin(s.Coin);
-    s.CoinChanged += (_, newValue) => UpdateCoin(newValue);
+    s.CoinChanged += (newValue, _) => UpdateCoin(newValue);
 }
 ```
 

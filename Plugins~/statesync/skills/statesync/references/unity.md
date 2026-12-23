@@ -69,7 +69,7 @@ void Bind(PlayerState s)
     s.Roles.OnRemove += OnRoleRemoved;
 }
 
-void OnCoinChanged(long oldValue, long newValue) => _coinText.text = newValue.ToString();
+void OnCoinChanged(long newValue, long oldValue) => _coinText.text = newValue.ToString();
 ```
 
 - 如果订阅时面板还没数据，先手动调用一次刷新函数（框架没有 immediate 回放，当前值直接读属性）。
@@ -80,7 +80,7 @@ void OnCoinChanged(long oldValue, long newValue) => _coinText.text = newValue.To
 
 - 现有 Colyseus schema 的字段编号（`[Type(index, ...)]`）可直接作为 `StateSync` 的 `fieldId`，服务端 `[Sync(id)]` 与客户端 schema 编号天然一致；
 - 线格式与 `RollsRoyceServer/Shared/ShareLib/LobbySync` 的二进制补丁兼容（flags/version/op、集合 mode 0/1、内联编码），可渐进替换客户端 `__ApplySync` 为 StateSync 状态类，同时保留原有路径；
-- 原 schema 的 `ArraySchema`/`MapSchema` 事件在 StateSync 对应 `SyncList`/`SyncMap` 的 `OnAdd / OnChange / OnRemove`（注意参数顺序：StateSync 为 `(item, index)` / `(key, value)`，更直观）。
+- 原 schema 的 `ArraySchema`/`MapSchema` 事件在 StateSync 对应 `SyncList`/`SyncMap` 的 `OnAdd / OnChange / OnRemove`（参数顺序：`SyncList` 为 `(index, item)` / `(index, old, new)` / `(index, item)`，`SyncMap` 为 `(key, value)` / `(key, old, new)` / `(key, value)`）；所有字段同时生成 `XxxChanged(newValue, oldValue)` 事件。
 
 ## 6. 注意事项
 
